@@ -231,3 +231,52 @@ def test_key_lang_and_step_label():
     assert sc.step_label([('Серія', 'Trail'), ('Модель', 'Trail 300')]) == 'Модель - Trail 300'
     assert sc.step_label([('Призначення', 'Для дому'), ('Потужність', '5 кВт')]) == 'Призначення - Для дому, Потужність - 5 кВт'
     assert sc.step_label([('Тема', 'Як вибрати')]) == 'Як вибрати'
+
+
+def test_weak_brand_words_need_model_or_category(tmp_path):
+    cfg = sc.load_config(make_niche(tmp_path))
+    cfg['require_pattern'] = r'кав|кофе'
+    cfg['_require'] = sc.rx(cfg['require_pattern'])
+    cfg['brands'].append({'name': 'EcoFlow', 'slug': 'ecoflow', 'pattern': r'ecoflow', 'weak': r'\briver\b|рівер',
+                          'models': [r'\briver\s*\d\b']})
+    for b in cfg['brands']:
+        b['_rx'] = sc.rx(b['pattern']) if b.get('pattern') else None
+        b['_weak'] = sc.rx(b['weak']) if b.get('weak') else None
+        b['_models'] = [sc.rx(m) for m in b.get('models', [])]
+        b.setdefault('_series', [])
+    assert 'brand' not in sc.facets('river жк', cfg)                    # слово бренду без моделі й категорії
+    assert 'brand' not in sc.facets('рівер парк продам квартиру', cfg)
+    assert sc.facets('river 2', cfg)['brand'][0] == 'EcoFlow'          # модель - так
+    assert sc.facets('кавомашина river', cfg)['brand'][0] == 'EcoFlow'  # слово категорії - так
+    assert sc.facets('ecoflow', cfg)['brand'][0] == 'EcoFlow'          # однозначна назва - завжди
+    assert sc.removal_reason('river жк', sc.facets('river жк', cfg), cfg, []) == 'без ознак категорії'
+
+
+def test_min_input_volume_goes_to_removed(tmp_path):
+    cfg = sc.load_config(make_niche(tmp_path))
+    cfg['min_input_volume'] = 100
+    res = sc.build(cfg)
+    assert ('кавомашина з капучинатором недорого', 90, 'частотність нижче 100') in res['removed']
+    assert 'кавомашина' in res['kept']
+
+
+def test_power_with_lost_comma():
+    cfg = {'numeric': [{'name': 'Потужність', 'unit': 'W', 'patterns': [
+        {'regex': r'(?<![\d.,])(\d \d)\s*(?:квт|kw)\b', 'mult': 1000}, {'regex': r'(\d+(?:[.,]\d+)?)\s*(?:квт|kw)\b', 'mult': 1000}]}]}
+    for n in cfg['numeric']:
+        n['_rx'] = [(sc.rx(p['regex']), p['mult']) for p in n['patterns']]
+    cfg['brands'], cfg['attributes'] = [], []
+    assert sc.facets('зарядна станція 1 5 квт', cfg)['num:Потужність'][0] == 1500
+    assert sc.facets('зарядна станція 1,5 квт', cfg)['num:Потужність'][0] == 1500
+    assert sc.facets('зарядна станція 5 квт', cfg)['num:Потужність'][0] == 5000
+
+
+def test_ai_dismiss_by_model_explanation(tmp_path):
+    cfg = sc.load_config(make_niche(tmp_path))
+    cfg['ai_dismiss'] = [{'problem': 'не про товар', 'why': r'немає такого бренду'}]
+    cfg['ai_dismiss'][0]['_rx'], cfg['ai_dismiss'][0]['_why'] = None, sc.rx(cfg['ai_dismiss'][0]['why'])
+    res = sc.build(cfg)
+    rows = [{'Keyword': 'кавомашина', 'Проблема': 'не про товар', 'Сторінка': 'Кавомашини (база)', 'Пропозиція': '', 'Чому': 'немає такого бренду у списку'},
+            {'Keyword': 'кавомашина купити', 'Проблема': 'не про товар', 'Сторінка': 'Кавомашини (база)', 'Пропозиція': '', 'Чому': 'інший товар'}]
+    st = sc.ai_status(cfg, res, rows)
+    assert st['dismissed'] == 1 and 'кавомашина купити' in st['flagged']

@@ -70,7 +70,10 @@ def load_config(path):
     cfg.setdefault('base_name', 'Категорія')
     cfg.setdefault('category_url', '/')
     for b in cfg.get('brands', []):
-        b['_rx'] = rx(b['pattern'])
+        # pattern - однозначна назва бренду; weak - слова, що означають бренд лише разом із моделлю або словом
+        # категорії: «river», «delta», «xiaomi» (у Xiaomi є самокати й стайлери), «must»
+        b['_rx'] = rx(b['pattern']) if b.get('pattern') else None
+        b['_weak'] = rx(b['weak']) if b.get('weak') else None
         b['_models'] = [rx(m) for m in b.get('models', [])]
         b['_series'] = [(s['name'], s['slug'], rx(s['pattern'])) for s in b.get('series', [])]
     for n in cfg.get('numeric', []):
@@ -88,7 +91,9 @@ def load_config(path):
     # комерційні запити з інфо-словами («скільки коштує», «який купити») лишаються в кластерах, а не в статтях
     cfg['_commercial'] = rx(cfg['commercial_override']) if cfg.get('commercial_override') else None
     for r in cfg.get('ai_dismiss', []):
-        r['_rx'] = rx(r['pattern'])
+        # pattern - за ключем; why - за поясненням моделі («бренду немає у списку» - не підстава викидати ключ)
+        r['_rx'] = rx(r['pattern']) if r.get('pattern') else None
+        r['_why'] = rx(r['why']) if r.get('why') else None
     art = cfg.setdefault('articles', {})
     for t in art.get('topics', []):
         t['_rx'] = rx(t['pattern'])
@@ -139,27 +144,28 @@ def number_label(value, unit):
 def facets(k, cfg):
     f = {}
     aliases = cfg.get('aliases', {})
-    for b in cfg.get('brands', []):
-        if b['_rx'].search(k):
-            f['brand'] = (b['name'], b['slug'])
-            kk = k
-            for a, t in aliases.items():
-                kk = re.sub(a, t, kk)
-            for name, slug, s in b['_series']:
-                if s.search(kk):
-                    f['series'] = (name, slug)
-                    break
-            for m in b['_models']:
-                hit = m.search(kk)
-                if hit:
-                    f['model'] = model_label(hit.group(0))
-                    break
-            break
+    brands = cfg.get('brands', [])
+    hits = [(b, True) for b in brands if b['_rx'] and b['_rx'].search(k)]
+    hits += [(b, False) for b in brands if b['_weak'] and b['_weak'].search(k) and (b, True) not in hits]
+    for b, strong in hits:  # однозначна назва важить більше: «bluetti delta 2» - Bluetti, а не EcoFlow
+        kk = k
+        for a, t in aliases.items():
+            kk = re.sub(a, t, kk)
+        series = next(((name, slug) for name, slug, s in b['_series'] if s.search(kk)), None)
+        model = next((model_label(h.group(0)) for h in (m.search(kk) for m in b['_models']) if h), None)
+        if not strong and not model and not (cfg.get('_require') and cfg['_require'].search(k)):
+            continue  # «river жк», «xiaomi кормушка»: слово бренду без моделі й без ознаки категорії - не бренд
+        f['brand'] = (b['name'], b['slug'])
+        if series:
+            f['series'] = series
+        if model:
+            f['model'] = model
+        break
     for n in cfg.get('numeric', []):
         for r, mult in n['_rx']:
             hit = r.search(k)
             if hit:
-                val = round(float(hit.group(1).replace(',', '.')) * mult)
+                val = round(float(re.sub(r'[\s,]+', '.', hit.group(1).strip())) * mult)  # «1,5», «1.5» і «1 5 квт» - 1,5
                 f['num:' + n['name']] = (val, *number_label(val, n.get('unit', '')))
                 break
     for a in cfg.get('attributes', []):
@@ -230,7 +236,9 @@ def candidates(f, cfg, steps=None):
 
 # ---------- чистка ----------
 
-def removal_reason(k, f, cfg, minus):
+def removal_reason(k, f, cfg, minus, volume=None):
+    if volume is not None and volume < cfg.get('min_input_volume', 0):
+        return f'частотність нижче {cfg["min_input_volume"]}'  # хвіст вивантажень конкурентів: «1» = даних майже немає
     if is_minus(k, minus):
         hit = next(m for m in minus if (m in k if ' ' in m else m in k.split()))
         return f'гео, майданчик або сміття: «{hit}»'
@@ -390,7 +398,7 @@ def build(cfg, serp=None):
     for k, v in core.items():
         f = facets(k, cfg)
         feats[k] = f
-        why = removal_reason(k, f, cfg, minus)
+        why = removal_reason(k, f, cfg, minus, v)
         if why:
             removed.append((k, v, why))
         elif is_minus(k, info) and not (cfg['_commercial'] and cfg['_commercial'].search(k)):
@@ -449,7 +457,7 @@ def build(cfg, serp=None):
 
 def ai_status(cfg, res, ai_rows):
     """Знахідки ai_review.py проти поточного ядра: враховано правилами, відхилено агентом або лишилось тімліду."""
-    brands = [b['_rx'] for b in cfg.get('brands', [])]
+    brands = [b['_rx'] for b in cfg.get('brands', []) if b['_rx']]  # лише однозначні назви брендів
     out = {'applied': 0, 'dismissed': 0, 'flagged': {}}
     for r in ai_rows:
         k, prob = r['Keyword'], r['Проблема']
@@ -460,7 +468,8 @@ def ai_status(cfg, res, ai_rows):
             continue
         dismiss = ((prob == 'інша сторінка' and not r.get('Пропозиція'))
                    or (prob == 'не про товар' and any(b.search(k) for b in brands))
-                   or any(d['problem'] == prob and d['_rx'].search(k) for d in cfg.get('ai_dismiss', [])))
+                   or any(d['problem'] == prob and (d['_rx'] is None or d['_rx'].search(k))
+                          and (d['_why'] is None or d['_why'].search(r.get('Чому', ''))) for d in cfg.get('ai_dismiss', [])))
         if dismiss:
             out['dismissed'] += 1
         else:
