@@ -237,8 +237,8 @@ def candidates(f, cfg, steps=None):
 # ---------- чистка ----------
 
 def removal_reason(k, f, cfg, minus, volume=None):
-    if volume is not None and volume < cfg.get('min_input_volume', 0):
-        return f'частотність нижче {cfg["min_input_volume"]}'  # хвіст вивантажень конкурентів: «1» = даних майже немає
+    """Причина видалення. Поріг частотності - останнім: сміття лишається зі своєю причиною («генератори», «гео»),
+    а «частотність нижче N» отримують лише ключі категорії, які не набрали порогу."""
     if is_minus(k, minus):
         hit = next(m for m in minus if (m in k if ' ' in m else m in k.split()))
         return f'гео, майданчик або сміття: «{hit}»'
@@ -254,6 +254,8 @@ def removal_reason(k, f, cfg, minus, volume=None):
             return r['reason']
     if cfg.get('_require') and 'brand' not in f and not cfg['_require'].search(k):
         return 'без ознак категорії'
+    if volume is not None and volume < cfg.get('min_input_volume', 0):
+        return f'частотність нижче {cfg["min_input_volume"]}'
     return None
 
 
@@ -458,9 +460,13 @@ def build(cfg, serp=None):
 def ai_status(cfg, res, ai_rows):
     """Знахідки ai_review.py проти поточного ядра: враховано правилами, відхилено агентом або лишилось тімліду."""
     brands = [b['_rx'] for b in cfg.get('brands', []) if b['_rx']]  # лише однозначні назви брендів
-    out = {'applied': 0, 'dismissed': 0, 'flagged': {}}
+    out = {'applied': 0, 'low_volume': 0, 'dismissed': 0, 'flagged': {}}
+    low = {k for k, _, why in res['removed'] if why.startswith('частотність')}
     for r in ai_rows:
         k, prob = r['Keyword'], r['Проблема']
+        if k in low:  # ключ прибрано порогом частотності, а не правилом за знахідкою
+            out['low_volume'] += 1
+            continue
         # враховано: ключ видалено або в інфо; для «інша сторінка» - ключ переїхав. Інші переїзди (перейменування
         # сторінки, модель замість бренду) знахідку не закривають.
         if k not in res['kept'] or (prob == 'інша сторінка' and res['page_of'].get(k) != r['Сторінка']):
@@ -631,7 +637,9 @@ def write_outputs(cfg, res, out, serp=None, ai=None, articles_ex=None):
         ('Дублів з тією ж частотою', len(res['dup_of'])),
         ('Поріг сторінки', f'>= {cfg["thresholds"]["min_keys"]} ключі і >= {cfg["thresholds"]["min_volume"]} на місяць'),
         ('Перевірка видачі', (f'{len(sp)} сторінок, злито {sum(1 for d in sp.values() if d["decision"] == "merge")}' if sp else 'не запускалась')),
-        ('Перевірка ШІ', (f'{ai["total"]} знахідок: враховано правилами {ai["applied"]}, відхилено агентом {ai["dismissed"]}, '
+        ('Перевірка ШІ', (f'{ai["total"]} знахідок: враховано правилами {ai["applied"]}, '
+                          + (f'ключ прибрано порогом частотності {ai["low_volume"]}, ' if ai.get('low_volume') else '')
+                          + f'відхилено агентом {ai["dismissed"]}, '
                           f'на рішення тімліда {len(ai["flagged"])} (у колонці «Коментар»)') if ai else 'не запускалась'),
         ('Конкуренти', ', '.join(r['competitor'] for r in comp['competitors']) if comp else 'не аналізувались'),
         ('Причини видалення', '; '.join(f'{k}: {v}' for k, v in rem_by.most_common())),

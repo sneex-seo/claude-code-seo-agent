@@ -73,7 +73,7 @@
   "min_keys": 3,
   "min_volume": 50
  },
- "min_input_volume": 10,
+ "min_input_volume": 20,
  "output": {
   "split_lang": true,
   "neutral_lang": "uk"
